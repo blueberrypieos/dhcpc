@@ -1,3 +1,11 @@
+dhcpc (5) blueberry-pie-os; urgency=medium
+
+  * List confirmed IPv4 gateways with -P.
+  * Use -p to choose a preferred interface or return to automatic selection.
+  * Keep route and DNS selection together when links change.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 00:00:00 +0000
+
 dhcpc (4) blueberry-pie-os; urgency=medium
 
   * Add dhcpc -a to supervise one client per Ethernet interface,

@@ -7,6 +7,14 @@
  *
  *   dhcpc [-1] [-t SECONDS] INTERFACE
  *   dhcpc -a
+ *   dhcpc -P
+ *   dhcpc -p INTERFACE [ROUTER]
+ *   dhcpc -p auto
+ *
+ * -P lists the IPv4 preference and usable, confirmed DHCP gateways.
+ * -p prefers one of these interfaces until reboot or a return to auto.
+ * With ROUTER, the current lease must still offer that gateway.
+ * Automatic selection takes over while the preferred link is unavailable.
  *
  * It gets a lease, gives the interface its address and a subnet route of
  * its own, records the lease in /var/run/dhcpc/INTERFACE, then stays in
@@ -29,7 +37,7 @@
  * default route stays meanwhile. An address that does not go when it
  * should is tried again every 5 s.
  *
- * The default route goes through the lowest-numbered connected Ethernet
+ * In automatic mode the default goes through the lowest-numbered connected Ethernet
  * interface with a lease and a router, en0 before en1, and a lease a
  * server has confirmed goes before one that stays without an answer.
  * /var/run/resolv.conf, which /etc/resolv.conf links to, has that lease's
@@ -588,34 +596,37 @@ subnet_route(int type, const struct lease *l)
  * Write /var/run/resolv.conf from interface name's lease, if it changes it,
  * even with no name servers; with l NULL, for no lease.
  */
-static void
+static bool
 write_resolv_conf(const char *name, const struct lease *l)
 {
 	const char *tmp = "/var/run/resolv.conf.dhcpc";
 	char text[1024], old[1024];
 	size_t len = resolv_text(text, sizeof(text), name, l);
 	FILE *f;
+	bool ok;
 
 	if (len >= sizeof(text)) {
-		return;
+		return false;
 	}
 	f = fopen("/var/run/resolv.conf", "r");
 	if (f != NULL) {
 		size_t n = fread(old, 1, sizeof(old), f);
+		ok = !ferror(f) && n == len && memcmp(old, text, len) == 0;
 		fclose(f);
-		if (n == len && memcmp(old, text, len) == 0) {
-			return;
+		if (ok) {
+			return true;
 		}
 	}
 	f = fopen(tmp, "w");
 	if (f == NULL) {
 		logmsg("%s: %s", tmp, strerror(errno));
-		return;
+		return false;
 	}
-	fwrite(text, 1, len, f);
-	if (fclose(f) != 0 || rename(tmp, "/var/run/resolv.conf") != 0) {
+	ok = fwrite(text, 1, len, f) == len;
+	if (fclose(f) != 0 || !ok || rename(tmp, "/var/run/resolv.conf") != 0) {
 		logmsg("/var/run/resolv.conf: %s", strerror(errno));
-		return;
+		unlink(tmp);
+		return false;
 	}
 	/* mDNSResponder re-reads it on a hangup. */
 	FILE *pidf = fopen("/var/run/mDNSResponder.pid", "r");
@@ -626,6 +637,7 @@ write_resolv_conf(const char *name, const struct lease *l)
 		}
 		fclose(pidf);
 	}
+	return true;
 }
 
 /* Write len bytes of text to path through path.new and a rename, so that path is whole or as it was. */
@@ -704,6 +716,7 @@ read_state(const char *name, struct record *r)
 }
 
 #define MARKER  STATE_DIR "/.default"
+#define PREFERENCE STATE_DIR "/.preferred"
 
 /* The marker of the default routes dhcpc set, if it is there and whole. */
 static bool
@@ -963,6 +976,33 @@ delete_default_route(struct in_addr gw)
 	return ok;
 }
 
+static bool
+route_matches(const struct kroute *k, const struct droute *r)
+{
+	if (r == NULL) {
+		return k->probe == PROBE_NONE;
+	}
+	return k->probe == PROBE_FOUND && k->r.ifindex == r->ifindex && k->r.router.s_addr == r->router.s_addr;
+}
+
+static bool
+restore_default_route(const struct kroute *before, const struct droute *target, struct kroute *now)
+{
+	const struct droute *old = before->probe == PROBE_FOUND ? &before->r : NULL;
+	bool ok;
+
+	default_route(now);
+	if (route_matches(now, old)) {
+		return true;
+	}
+	if (now->probe == PROBE_FOUND && !route_matches(now, target)) {
+		return false;
+	}
+	ok = old ? set_default_route(old->router, old->name) : target && delete_default_route(target->router);
+	default_route(now);
+	return now->probe == PROBE_FAILED ? ok : route_matches(now, old);
+}
+
 /*
  * Choose the interface the default route goes through, by elect_choose()
  * over the interfaces whose record is current, and do as elect_plan()
@@ -971,8 +1011,8 @@ delete_default_route(struct in_addr gw)
  * before the route changes, so that whenever a dhcpc stops, the routes it
  * may have set are listed.
  */
-static void
-elect(void)
+static int
+select_gateway(bool list, const char *request, const char *gateway)
 {
 	struct candidate cand[32];
 	char names[32][IFNAMSIZ];
@@ -980,22 +1020,42 @@ elect(void)
 	struct ifaddr4 set[32], covered[32];
 	struct marker was, m;
 	struct droute win;
-	struct kroute k;
+	struct kroute k, after;
 	struct eplan ep;
-	int64_t now = uptime();
 	int n = 0, ns = 0, best, lock;
 	bool known, found = false, unrecorded = false;
 	DIR *d;
 	struct dirent *e;
+	char previous[IFNAMSIZ] = { 0 };
+	int rc = 0, preferred = -1;
 
-	mkdir(STATE_DIR, 0755);
-	lock = open(STATE_DIR "/.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-	if (lock < 0) {
-		return;
+	if (!list) {
+		mkdir(STATE_DIR, 0755);
 	}
-	flock(lock, LOCK_EX);
+	lock = open(STATE_DIR "/.lock", (list ? O_RDONLY : O_RDWR | O_CREAT) | O_CLOEXEC, 0644);
+	if (lock < 0) {
+		if (list && errno == ENOENT) {
+			printf("preferred auto\n");
+			return 0;
+		}
+		return 1;
+	}
+	if (flock(lock, list ? LOCK_SH : LOCK_EX) < 0) {
+		close(lock);
+		return 1;
+	}
+	int64_t now = uptime();
+	ssize_t len = read_file(PREFERENCE, previous, sizeof(previous));
+	if (len < 3 || strncmp(previous, "en", 2) || strspn(previous + 2, "0123456789") != (size_t)len - 2) {
+		strlcpy(previous, "auto", sizeof(previous));
+	}
+	const char *choice = request ? request : previous;
 	d = opendir(STATE_DIR);
-	while (d != NULL && n < 32 && (e = readdir(d)) != NULL) {
+	if (d == NULL) {
+		rc = 1;
+		goto done;
+	}
+	while (n < 32 && (e = readdir(d)) != NULL) {
 		uint8_t hw[6];
 		char *end;
 		long unit;
@@ -1019,8 +1079,28 @@ elect(void)
 		cand[n].confirmed = recs[n].status == L_CONFIRMED;
 		n++;
 	}
-	if (d != NULL) {
-		closedir(d);
+	closedir(d);
+	if (list) {
+		printf("preferred %s\n", previous);
+	}
+	for (int i = 0; i < n; i++) {
+		if (!cand[i].router || !cand[i].connected || !cand[i].confirmed) {
+			continue;
+		}
+		const char *router = inet_ntoa(recs[i].l.router);
+		if (list) {
+			printf("%s %s\n", names[i], router);
+		}
+		if (strcmp(names[i], choice) == 0 && (!gateway || strcmp(gateway, router) == 0)) {
+			preferred = i;
+		}
+	}
+	if (list) {
+		goto done;
+	}
+	if (request && preferred < 0 && strcmp(request, "auto")) {
+		rc = 3;
+		goto done;
 	}
 	known = read_marker(&was);
 	if (!known) {
@@ -1040,35 +1120,86 @@ elect(void)
 		}
 	}
 	default_route(&k);
-	best = elect_choose(cand, n);
+	best = preferred >= 0 ? preferred : elect_choose(cand, n);
 	memset(&win, 0, sizeof(win));
 	if (best >= 0) {
 		strlcpy(win.name, names[best], sizeof(win.name));
 		win.ifindex = recs[best].ifindex;
 		win.router = recs[best].l.router;
 	}
-	elect_plan(best >= 0 ? &win : NULL, found, unrecorded, known ? &was : NULL, &k, &ep);
-	if (ep.settle && (!ep.set || (write_marker(&ep.intent) && set_default_route(win.router, win.name)))) {
-		memset(&m, 0, sizeof(m));
-		marker_add(&m, &win);
-		if (write_marker(&m)) {
-			logmsg("default route through %s, router %s", win.name, inet_ntoa(win.router));
+	const struct droute *target = best >= 0 ? &win : NULL;
+	const struct lease *lease = best >= 0 ? &recs[best].l : NULL;
+	elect_plan(target, found, unrecorded, known ? &was : NULL, &k, &ep);
+	if (request && (ep.resolv || ep.clear) && k.probe == PROBE_FAILED) {
+		rc = 4;
+		goto done;
+	}
+	if (request && !write_file(PREFERENCE, request, strlen(request))) {
+		rc = 1;
+		goto done;
+	}
+	if (ep.set && !write_marker(&ep.intent)) {
+		rc = 1;
+		goto undo_preference;
+	}
+	if ((ep.set && !set_default_route(win.router, win.name)) ||
+	    (ep.remove && !delete_default_route(k.r.router))) {
+		rc = 4;
+		goto undo_marker;
+	}
+	if (request && (ep.resolv || ep.remove)) {
+		default_route(&after);
+		if (!route_matches(&after, target)) {
+			rc = 4;
 		}
 	}
-	if (ep.resolv) {
-		write_resolv_conf(names[best], &recs[best].l);
+	if (!rc && (ep.resolv || ep.clear) && !write_resolv_conf(target ? target->name : NULL, lease)) {
+		rc = 1;
 	}
-	if (ep.clear) {
-		write_resolv_conf(NULL, NULL);
+	if (request && rc) {
+		if ((!ep.set && !ep.remove) || restore_default_route(&k, target, &after)) {
+			goto undo_marker;
+		}
+		logmsg("cannot restore the previous default route");
+		if (!route_matches(&after, target)) {
+			goto undo_preference;
+		}
+		if (!write_resolv_conf(target ? target->name : NULL, lease)) {
+			goto done;
+		}
 	}
-	if ((ep.remove && delete_default_route(k.r.router)) || ep.none) {
+	if (ep.settle || ep.remove || ep.none) {
 		memset(&m, 0, sizeof(m));
-		if (write_marker(&m) && (ep.remove || (known && was.n > 0))) {
+		if (ep.settle) {
+			marker_add(&m, &win);
+		}
+		if (!write_marker(&m)) {
+			rc = 1;
+		} else if (ep.settle) {
+			logmsg("default route through %s, router %s", win.name, inet_ntoa(win.router));
+		} else if (ep.remove || (known && was.n > 0)) {
 			logmsg("no interface for the default route");
 		}
 	}
+	goto done;
+undo_marker:
+	if (ep.set && (known ? !write_marker(&was) : unlink(MARKER) != 0)) {
+		rc = 1;
+	}
+undo_preference:
+	if (request && !write_file(PREFERENCE, previous, strlen(previous))) {
+		rc = 1;
+	}
+done:
 	flock(lock, LOCK_UN);
 	close(lock);
+	return rc;
+}
+
+static void
+elect(void)
+{
+	select_gateway(false, NULL, NULL);
 }
 
 /* What the client asks of the interface and the system. */
@@ -1660,7 +1791,8 @@ supervise(void)
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: dhcpc [-1] [-t seconds] interface\n       dhcpc -a\n");
+	fprintf(stderr, "usage: dhcpc [-1] [-t seconds] interface\n       dhcpc -a\n"
+	    "       dhcpc -P\n       dhcpc -p interface [router] | auto\n");
 	exit(2);
 }
 
@@ -1670,6 +1802,20 @@ main(int argc, char **argv)
 	bool once = false, all = false;
 	int wait = 30;
 	int ch, lock;
+
+	if (argc == 2 && !strcmp(argv[1], "-P")) {
+		return select_gateway(true, NULL, NULL);
+	}
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "-p")) {
+		if ((argc == 4 && !strcmp(argv[2], "auto")) || strlen(argv[2]) >= IFNAMSIZ) {
+			usage();
+		}
+		int rc = select_gateway(false, argv[2], argc == 4 ? argv[3] : NULL);
+		if (rc) {
+			warnx("%s", rc == 3 ? "gateway no longer available" : "cannot set default route");
+		}
+		return rc;
+	}
 
 	while ((ch = getopt(argc, argv, "1at:")) != -1) {
 		switch (ch) {
