@@ -13,5 +13,7 @@ Package: dhcpc
 Architecture: darwin-arm64
 Priority: required
 Depends: libsystem
-Description: DHCP client
- dhcpc, a DHCP client for IPv4, installed as /sbin/dhcpc.
+Description: DHCP client and IPv6 setup
+ dhcpc, a DHCP client for IPv4 that also starts IPv6 on the interfaces it
+ follows, and ip6config, which starts and stops IPv6 on an interface. Both
+ are in /sbin.

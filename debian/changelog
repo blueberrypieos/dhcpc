@@ -1,3 +1,23 @@
+dhcpc (6) blueberry-pie-os; urgency=medium
+
+  * Add ip6config, which starts and stops IPv6 on an interface.
+  * dhcpc starts IPv6 on each interface it follows, also on one attached
+    later, and asks its routers when the link comes up.
+  * After a loss of the link, dhcpc asks the router of the next lease by
+    ARP. When its hardware address is another one, dhcpc removes the IPv6
+    addresses and routers that advertisements gave before, and asks the
+    IPv6 routers again. Addresses set by hand stay. A static router or a static
+    default route keeps the routers.
+  * The IPv6 default route goes through the interface that has the IPv4
+    default route, and otherwise through the lowest-numbered connected
+    Ethernet interface.
+  * Start on a full disk too. dhcpc keeps its records in memory while no
+    file can be written. It took a full disk for a second dhcpc and ended.
+    Its locks are in /var/db/dhcpc.lock, which only root can open. The
+    name servers go to /etc/resolv.conf within seconds once there is room.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 28 Dec 2026 06:19:50 +0000
+
 dhcpc (5) blueberry-pie-os; urgency=medium
 
   * List confirmed IPv4 gateways with -P.

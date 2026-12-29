@@ -4,6 +4,9 @@
 set -e
 [ "$1" = configure ] || exit 0
 r=${DPKG_ROOT:-}
+if [ -z "$r" ] && [ -d /var/db ] && [ ! -e /var/db/dhcpc.lock ]; then
+	(umask 077; set -C; : > /var/db/dhcpc.lock) 2>/dev/null || true
+fi
 running=
 if [ -n "${2:-}" ] && [ -z "$r" ]; then
 	running=$(ps -axo pid=,ruid=,args= |
@@ -41,6 +44,9 @@ if [ ! -L "$r/etc/resolv.conf" ]; then
 	if [ ! -e "$r/etc/resolv.conf" ]; then
 		ln -s ../var/run/resolv.conf "$r/etc/resolv.conf"
 	fi
+fi
+if [ -n "$running" ] && [ -x /sbin/ip6config ]; then
+	/sbin/ip6config start-v6 lo0 || true
 fi
 echo "$running" | awk 'NF { $1 = ""; $2 = ""; print }' | while read -r args; do
 	/sbin/dhcpc $args > /dev/null 2>&1 &

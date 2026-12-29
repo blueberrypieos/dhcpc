@@ -499,6 +499,12 @@ client_next(const struct client *c)
 	return t;
 }
 
+bool
+network_other(const struct network *a, const struct network *b)
+{
+	return a->gw_known && b->gw_known && memcmp(a->gw, b->gw, sizeof(a->gw)) != 0;
+}
+
 int
 elect_choose(const struct candidate *c, int n)
 {

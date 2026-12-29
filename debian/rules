@@ -4,16 +4,24 @@
 
 include /usr/share/pietoolchain/rules.mk
 
-$(OBJ)/%.o: $(SRCROOT)/%.c $(SRCROOT)/client.h $(SRCROOT)/msg.h $(SRCROOT)/state.h
-	@mkdir -p $(OBJ)
-	$(CC) $(BASE_CFLAGS) -Wall -Wextra -c $< -o $@
+ip6_FLAGS := -I$(SDK)/System/Library/Frameworks/System.framework/PrivateHeaders
 
-$(OBJ)/dhcpc: $(OBJ)/dhcpc.o $(OBJ)/client.o $(OBJ)/msg.o $(OBJ)/state.o
+$(OBJ)/%.o: $(SRCROOT)/%.c $(SRCROOT)/client.h $(SRCROOT)/ip6.h $(SRCROOT)/msg.h $(SRCROOT)/state.h \
+    $(SRCROOT)/store.h $(SRCROOT)/v6.h
+	@mkdir -p $(OBJ)
+	$(CC) $(BASE_CFLAGS) -Wall -Wextra $($*_FLAGS) -c $< -o $@
+
+$(OBJ)/dhcpc: $(OBJ)/dhcpc.o $(OBJ)/client.o $(OBJ)/ip6.o $(OBJ)/msg.o $(OBJ)/state.o $(OBJ)/store.o \
+    $(OBJ)/v6.o
 	$(CC) $(BASE_LDFLAGS) $^ -o $@
 
-install: $(OBJ)/dhcpc
+$(OBJ)/ip6config: $(OBJ)/ip6config.o $(OBJ)/ip6.o
+	$(CC) $(BASE_LDFLAGS) $^ -o $@
+
+install: $(OBJ)/dhcpc $(OBJ)/ip6config
 	install -d $(ROOT)/sbin
 	install -m 755 $(OBJ)/dhcpc $(ROOT)/sbin/dhcpc
+	install -m 755 $(OBJ)/ip6config $(ROOT)/sbin/ip6config
 	install -D -m 755 debian/postinst $(ROOT)/DEBIAN/postinst
 
 .PHONY: install

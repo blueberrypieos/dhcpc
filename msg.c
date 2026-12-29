@@ -367,3 +367,38 @@ msg_parse(const uint8_t *f, size_t len, uint32_t xid, const uint8_t mac[6], stru
 		return false;
 	}
 }
+
+/* Ethernet and IPv4 in ARP, with their address lengths. */
+static const uint8_t arp_kind[6] = { 0, 1, 8, 0, 6, 4 };
+
+void
+arp_ask(uint8_t out[ARP_FRAME], const uint8_t mac[6], struct in_addr from, struct in_addr to)
+{
+	uint8_t *a = out + ETH_LEN;
+
+	memset(out, 0, ARP_FRAME);
+	memset(out, 0xff, 6);
+	memcpy(out + 6, mac, 6);
+	put16(out + 12, 0x0806);
+	memcpy(a, arp_kind, sizeof(arp_kind));
+	put16(a + 6, 1);
+	memcpy(a + 8, mac, 6);
+	memcpy(a + 14, &from, 4);
+	memcpy(a + 24, &to, 4);
+}
+
+bool
+arp_answer(const uint8_t *f, size_t len, const uint8_t mac[6], struct in_addr from, struct in_addr to,
+    uint8_t hw[6])
+{
+	static const uint8_t none[6];
+	const uint8_t *a = f + ETH_LEN;
+
+	if (len < ARP_FRAME || get16(f + 12) != 0x0806 || memcmp(a, arp_kind, sizeof(arp_kind)) != 0 ||
+	    get16(a + 6) != 2 || memcmp(a + 14, &to, 4) != 0 || memcmp(a + 18, mac, 6) != 0 ||
+	    memcmp(a + 24, &from, 4) != 0 || (a[8] & 1) != 0 || memcmp(a + 8, none, 6) == 0) {
+		return false;
+	}
+	memcpy(hw, a + 8, 6);
+	return true;
+}

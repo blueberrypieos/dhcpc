@@ -132,6 +132,23 @@ struct candidate {
 	bool router, connected, confirmed;
 };
 
+/*
+ * The network of an interface with a confirmed lease: the leased address,
+ * the lease's router, and the hardware address that the router answered
+ * from, if gw_known.
+ */
+struct network {
+	struct in_addr addr, router;
+	bool gw_known;
+	uint8_t gw[6];
+};
+
+/*
+ * a and b are different networks: the hardware addresses of both routers
+ * are known, and they differ.
+ */
+bool network_other(const struct network *a, const struct network *b);
+
 int elect_choose(const struct candidate *c, int n);
 
 /*

@@ -46,9 +46,35 @@
  * interface's link or flags change. With no interface to choose, the
  * default route dhcpc set goes and resolv.conf has no name servers.
  *
+ * It starts IPv6 on the interface too. When the link comes up, it asks the
+ * IPv6 routers for an advertisement, from which the kernel makes addresses
+ * and a default route. It asks three times, and four times more within
+ * nine minutes while the kernel knows no router.
+ *
+ * After it saw the link go and come back, it asks the router of the next
+ * lease by ARP. The network is another one when only hardware addresses
+ * answer that differ from the earlier router's. Then the addresses go that IPv6 advertisements had given
+ * before, and the IPv6 routers of the interface, unless a router there or
+ * an IPv6 default route is static, and it asks the routers again. On the
+ * same network, without a lease or an answer, they stay until
+ * their lifetime ends. Addresses, routers and routes set by hand stay, but
+ * a learned route that was only changed by hand goes with its router.
+ *
+ * The IPv6 default route goes through the interface that has the IPv4
+ * default route, and otherwise through the lowest-numbered connected
+ * Ethernet interface. IPv6 name servers are not used. With -1 dhcpc
+ * usually ends before it has asked the IPv6 routers.
+ *
  * -a starts a dhcpc for each Ethernet interface there is, and for each
  * one that appears later, and stays in the foreground. One dhcpc runs for
  * each interface.
+ *
+ * On a full disk dhcpc keeps its records in shared memory, and tries every
+ * 5 s to write them to files again. /var/run/resolv.conf stays as it was,
+ * or is missing after a start of the system, until dhcpc can write it. The
+ * locks are in /var/db/dhcpc.lock. If there is no room for this file, dhcpc
+ * goes on without a lock, asks for it every 5 s, and ends when another
+ * dhcpc has it.
  *
  * dhcpc sends and receives through BPF, since the interface has no
  * address to send from at first. Renewing goes through a UDP socket bound
@@ -67,6 +93,7 @@
 #include <net/bpf.h>
 #include <net/ethernet.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <net/if_dl.h>
 #include <net/if_media.h>
 #include <net/if_var.h>
@@ -78,7 +105,6 @@
 #include <netinet/udp.h>
 #include <arpa/inet.h>
 
-#include <dirent.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -96,13 +122,21 @@
 #include <unistd.h>
 
 #include "client.h"
+#include "ip6.h"
 #include "msg.h"
 #include "state.h"
+#include "store.h"
+#include "v6.h"
 
 #define CLIENT_PORT     68
 #define SERVER_PORT     67
-#define STATE_DIR       "/var/run/dhcpc"
 #define CHECK_MS        60000   /* how often a worker looks at its interface without an event */
+#define V6_ADDRS        32      /* autoconfigured addresses that are removed at most */
+#define ARP_ASKS        3
+#define ARP_MS          1000
+#define REMOVE_TRIES    4
+#define V6_FIRST_MS     2000    /* the link-local address is past its duplicate check by then */
+#define SLEPT_MS        5000    /* a longer standstill of the uptime is a sleep */
 #define RETRY_MS        5000    /* how often a record or an address that would not go is tried again */
 
 static const char *ifname;
@@ -113,15 +147,36 @@ static u_int bpflen;
 static uint8_t *bpfbuf;
 static FILE *logfile;
 static bool foreground = true;
+static bool once;                /* -1 */
 static int kev = -1;
 static int sink = -1;           /* port 68, so that unicast replies do not draw port unreachables */
 static unsigned int bpf_gen;    /* counts BPF's opens and closes */
 static uint32_t bpf_client_gen; /* the client's arrival BPF was opened for */
 static bool subnet_added, elect_wanted;
 static struct record rec;       /* what /var/run/dhcpc/IF says, or is to say */
-static bool rec_dirty;          /* rec could not be written */
-static int64_t retry_at;        /* when rec and rec's addresses to remove are tried again */
+static bool rec_dirty;          /* rec could not be kept */
+static bool unlocked;           /* the lock for the interface could not be asked for */
+static bool resolv_dirty;       /* /var/run/resolv.conf could not be written */
+static int64_t retry_at;        /* when these and rec's addresses to remove are tried again */
 static struct client cl;
+static struct v6ask ask;        /* the questions to the interface's IPv6 routers */
+static bool v6_on;              /* IPv6 is started on the interface */
+static struct network net;      /* of the confirmed lease */
+static struct network before;   /* before the link went, while lost */
+static bool lost;               /* the link went, and no lease has told the network since */
+static struct {                 /* the ARP questions to the lease's router */
+	int left;
+	bool sent;
+	int64_t at;
+} arp;
+static struct {                 /* what IPv6 kept from before the link went, and its removal */
+	struct v6addr addr[V6_ADDRS];
+	int n;
+	bool unread;            /* the addresses could not be read: nothing is removed */
+	bool routers;
+	int tries;
+	int64_t at;
+} old;
 
 static void elect(void);
 
@@ -165,6 +220,25 @@ logmsg(const char *fmt, ...)
 	if (foreground) {
 		fprintf(stderr, "dhcpc: %s\n", text);
 	}
+}
+
+/* The last failure of one kind of request, to log it once. */
+struct fault {
+	const char *step;
+	int err;
+};
+
+/* Log that step failed on interface name, unless f has it already. With step NULL it went well. */
+static void
+fault_log(struct fault *f, const char *name, const char *step)
+{
+	int e = errno;
+
+	if (step != NULL && (f->step != step || f->err != e)) {
+		logmsg("%s: %s: %s", name, step, strerror(e));
+	}
+	f->step = step;
+	f->err = e;
 }
 
 /* The kernel's data link events: interfaces coming and going, links, flags. */
@@ -309,7 +383,7 @@ link_now(const char *name)
  * Enterprises, see ``http://www.vix.com''.
  */
 
-/* A BPF device on the interface that passes UDP datagrams to port 68. */
+/* A BPF device on the interface that passes UDP datagrams to port 68 and answers to ARP. */
 static void
 bpf_open(void)
 {
@@ -317,12 +391,16 @@ bpf_open(void)
 		BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 12),                 /* ethertype */
 		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ETHERTYPE_IP, 0, 8),
 		BPF_STMT(BPF_LD + BPF_B + BPF_ABS, 23),                 /* IP protocol */
-		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, IPPROTO_UDP, 0, 6),
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, IPPROTO_UDP, 0, 10),
 		BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 20),                 /* fragment offset */
-		BPF_JUMP(BPF_JMP + BPF_JSET + BPF_K, 0x1fff, 4, 0),
+		BPF_JUMP(BPF_JMP + BPF_JSET + BPF_K, 0x1fff, 8, 0),
 		BPF_STMT(BPF_LDX + BPF_B + BPF_MSH, 14),                /* IP header length */
 		BPF_STMT(BPF_LD + BPF_H + BPF_IND, 16),                 /* UDP destination port */
-		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, CLIENT_PORT, 0, 1),
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, CLIENT_PORT, 0, 5),
+		BPF_STMT(BPF_RET + BPF_K, (u_int)-1),
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ETHERTYPE_ARP, 0, 3),
+		BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 20),                 /* ARP operation */
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ARPOP_REPLY, 0, 1),
 		BPF_STMT(BPF_RET + BPF_K, (u_int)-1),
 		BPF_STMT(BPF_RET + BPF_K, 0),
 	};
@@ -594,11 +672,13 @@ subnet_route(int type, const struct lease *l)
 
 /*
  * Write /var/run/resolv.conf from interface name's lease, if it changes it,
- * even with no name servers; with l NULL, for no lease.
+ * even with no name servers; with l NULL, for no lease. If it cannot be
+ * written, it stays as it was, and is tried again.
  */
 static bool
 write_resolv_conf(const char *name, const struct lease *l)
 {
+	static struct fault fault;
 	const char *tmp = "/var/run/resolv.conf.dhcpc";
 	char text[1024], old[1024];
 	size_t len = resolv_text(text, sizeof(text), name, l);
@@ -614,20 +694,24 @@ write_resolv_conf(const char *name, const struct lease *l)
 		ok = !ferror(f) && n == len && memcmp(old, text, len) == 0;
 		fclose(f);
 		if (ok) {
+			resolv_dirty = false;
 			return true;
 		}
 	}
+	resolv_dirty = true;
 	f = fopen(tmp, "w");
 	if (f == NULL) {
-		logmsg("%s: %s", tmp, strerror(errno));
+		fault_log(&fault, tmp, "cannot write the name servers");
 		return false;
 	}
 	ok = fwrite(text, 1, len, f) == len;
 	if (fclose(f) != 0 || !ok || rename(tmp, "/var/run/resolv.conf") != 0) {
-		logmsg("/var/run/resolv.conf: %s", strerror(errno));
+		fault_log(&fault, "/var/run/resolv.conf", "cannot write the name servers");
 		unlink(tmp);
 		return false;
 	}
+	fault_log(&fault, tmp, NULL);
+	resolv_dirty = false;
 	/* mDNSResponder re-reads it on a hangup. */
 	FILE *pidf = fopen("/var/run/mDNSResponder.pid", "r");
 	int pid;
@@ -640,55 +724,27 @@ write_resolv_conf(const char *name, const struct lease *l)
 	return true;
 }
 
-/* Write len bytes of text to path through path.new and a rename, so that path is whole or as it was. */
-static bool
-write_file(const char *path, const char *text, size_t len)
+/* Keep len bytes of text as name, in memory if the disk takes no file. */
+static enum stored
+keep(const char *name, const char *text, size_t len)
 {
-	char tmp[80];
-	bool ok;
-	int fd;
+	static struct fault fault;
+	enum stored r = store_write(name, text, len);
 
-	snprintf(tmp, sizeof(tmp), "%s.new", path);
-	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	if (fd < 0) {
-		logmsg("%s: %s", tmp, strerror(errno));
-		return false;
-	}
-	ok = write(fd, text, len) == (ssize_t)len;
-	if (close(fd) != 0 || !ok || rename(tmp, path) != 0) {
-		logmsg("%s: %s", path, strerror(errno));
-		unlink(tmp);
-		return false;
-	}
-	return true;
-}
-
-/* path's text into buf, which holds cap bytes: its length, or -1 if it is not there or does not fit. */
-static ssize_t
-read_file(const char *path, char *buf, size_t cap)
-{
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	size_t len = 0;
-	ssize_t n;
-
-	if (fd < 0) {
-		return -1;
-	}
-	while (len < cap && (n = read(fd, buf + len, cap - len)) > 0) {
-		len += (size_t)n;
-	}
-	close(fd);
-	return len < cap ? (ssize_t)len : -1;
+	fault_log(&fault, STATE_DIR, r == STORE_FILE ? NULL : r == STORE_MEMORY ?
+	    "no file can be written, using memory" : "nothing can be kept");
+	return r;
 }
 
 /*
- * Write rec to /var/run/dhcpc/IF, for the election and for a dhcpc that
- * takes the interface over. If it cannot be written, it is tried again.
+ * Keep rec as IF, for the election and for a dhcpc that takes the
+ * interface over. If it cannot be kept, it is tried again.
  */
 static bool
 save(void)
 {
-	char path[64], text[STATE_TEXT_MAX];
+	char text[STATE_TEXT_MAX];
+	enum stored r = STORE_FAILED;
 	size_t len;
 
 	memcpy(rec.mac, mac, sizeof(rec.mac));
@@ -697,33 +753,35 @@ save(void)
 		rec.has_lease = false;
 	}
 	len = record_format(text, sizeof(text), &rec);
-	mkdir(STATE_DIR, 0755);
-	snprintf(path, sizeof(path), STATE_DIR "/%s", ifname);
-	rec_dirty = len >= sizeof(text) || !write_file(path, text, len);
+	if (len < sizeof(text)) {
+		r = keep(ifname, text, len);
+	}
+	rec_dirty = r == STORE_FAILED;
 	return !rec_dirty;
 }
 
-/* Interface name's record, if there is one and it is whole. */
+/* Interface name's record, if there is one and it is whole. If it cannot be read, errno is not ENOENT. */
 static bool
 read_state(const char *name, struct record *r)
 {
-	char path[64], text[STATE_TEXT_MAX];
-	ssize_t len;
+	char text[STATE_TEXT_MAX];
+	ssize_t len = store_read(name, text, sizeof(text));
 
-	snprintf(path, sizeof(path), STATE_DIR "/%s", name);
-	len = read_file(path, text, sizeof(text));
+	if (len >= 0) {
+		errno = ENOENT;
+	}
 	return len >= 0 && record_parse(text, (size_t)len, r);
 }
 
-#define MARKER  STATE_DIR "/.default"
-#define PREFERENCE STATE_DIR "/.preferred"
+#define MARKER          ".default"
+#define PREFERENCE      ".preferred"
 
 /* The marker of the default routes dhcpc set, if it is there and whole. */
 static bool
 read_marker(struct marker *m)
 {
 	char text[STATE_TEXT_MAX];
-	ssize_t len = read_file(MARKER, text, sizeof(text));
+	ssize_t len = store_read(MARKER, text, sizeof(text));
 
 	memset(m, 0, sizeof(*m));
 	return len >= 0 && marker_parse(text, (size_t)len, m);
@@ -735,7 +793,7 @@ write_marker(const struct marker *m)
 	char text[STATE_TEXT_MAX];
 	size_t len = marker_format(text, sizeof(text), m);
 
-	return len < sizeof(text) && write_file(MARKER, text, len);
+	return len < sizeof(text) && keep(MARKER, text, len) != STORE_FAILED;
 }
 
 /* Whether interface name has addr, or its addresses could not be read. */
@@ -1022,64 +1080,60 @@ select_gateway(bool list, const char *request, const char *gateway)
 	struct droute win;
 	struct kroute k, after;
 	struct eplan ep;
-	int n = 0, ns = 0, best, lock;
+	struct if_nameindex *ifs = NULL;
+	int n = 0, ns = 0, best;
 	bool known, found = false, unrecorded = false;
-	DIR *d;
-	struct dirent *e;
 	char previous[IFNAMSIZ] = { 0 };
 	int rc = 0, preferred = -1;
+	static struct fault fault;
 
-	if (!list) {
-		mkdir(STATE_DIR, 0755);
-	}
-	lock = open(STATE_DIR "/.lock", (list ? O_RDONLY : O_RDWR | O_CREAT) | O_CLOEXEC, 0644);
-	if (lock < 0) {
-		if (list && errno == ENOENT) {
-			printf("preferred auto\n");
-			return 0;
-		}
-		return 1;
-	}
-	if (flock(lock, list ? LOCK_SH : LOCK_EX) < 0) {
-		close(lock);
-		return 1;
+	if (store_lock(list) || list) {
+		fault_log(&fault, "/var/db", NULL);
+	} else if (errno == EACCES || errno == EPERM) {
+		rc = 1;
+		goto done;
+	} else {
+		fault_log(&fault, "/var/db", "no lock for the default route");
 	}
 	int64_t now = uptime();
-	ssize_t len = read_file(PREFERENCE, previous, sizeof(previous));
+	ssize_t len = store_read(PREFERENCE, previous, sizeof(previous));
 	if (len < 3 || strncmp(previous, "en", 2) || strspn(previous + 2, "0123456789") != (size_t)len - 2) {
 		strlcpy(previous, "auto", sizeof(previous));
 	}
 	const char *choice = request ? request : previous;
-	d = opendir(STATE_DIR);
-	if (d == NULL) {
+	ifs = if_nameindex();
+	if (ifs == NULL) {
 		rc = 1;
 		goto done;
 	}
-	while (n < 32 && (e = readdir(d)) != NULL) {
+	for (struct if_nameindex *p = ifs; p->if_index != 0 && n < 32; p++) {
+		const char *name = p->if_name;
 		uint8_t hw[6];
-		char *end;
-		long unit;
 
-		if (strncmp(e->d_name, "en", 2) != 0 || strlen(e->d_name) >= IFNAMSIZ) {
+		if (v6_unit(name) < 0) {
 			continue;
 		}
-		unit = strtol(e->d_name + 2, &end, 10);
-		if (end == e->d_name + 2 || *end != '\0' || !read_state(e->d_name, &recs[n]) || !recs[n].has_lease ||
-		    !get_mac(e->d_name, hw) || !record_current(&recs[n], hw, if_nametoindex(e->d_name),
-		    has_addr(e->d_name, recs[n].l.addr), now)) {
+		if (!read_state(name, &recs[n])) {
+			if (errno != ENOENT && !list) {
+				rc = 1;
+				goto done;
+			}
+			continue;
+		}
+		if (!recs[n].has_lease || !get_mac(name, hw) ||
+		    !record_current(&recs[n], hw, p->if_index, has_addr(name, recs[n].l.addr), now)) {
 			continue;
 		}
 		found |= recs[n].status == L_FOUND;
-		strlcpy(names[n], e->d_name, sizeof(names[n]));
-		strlcpy(covered[n].name, e->d_name, sizeof(covered[n].name));
+		strlcpy(names[n], name, sizeof(names[n]));
+		strlcpy(covered[n].name, name, sizeof(covered[n].name));
 		covered[n].addr = recs[n].l.addr;
-		cand[n].unit = unit;
+		cand[n].unit = v6_unit(name);
 		cand[n].router = recs[n].l.router.s_addr != 0;
-		cand[n].connected = connected(e->d_name);
+		cand[n].connected = connected(name);
 		cand[n].confirmed = recs[n].status == L_CONFIRMED;
 		n++;
 	}
-	closedir(d);
 	if (list) {
 		printf("preferred %s\n", previous);
 	}
@@ -1134,7 +1188,7 @@ select_gateway(bool list, const char *request, const char *gateway)
 		rc = 4;
 		goto done;
 	}
-	if (request && !write_file(PREFERENCE, request, strlen(request))) {
+	if (request && keep(PREFERENCE, request, strlen(request)) == STORE_FAILED) {
 		rc = 1;
 		goto done;
 	}
@@ -1183,23 +1237,316 @@ select_gateway(bool list, const char *request, const char *gateway)
 	}
 	goto done;
 undo_marker:
-	if (ep.set && (known ? !write_marker(&was) : unlink(MARKER) != 0)) {
+	if (ep.set && (known ? !write_marker(&was) : !store_remove(MARKER))) {
 		rc = 1;
 	}
 undo_preference:
-	if (request && !write_file(PREFERENCE, previous, strlen(previous))) {
+	if (request && keep(PREFERENCE, previous, strlen(previous)) == STORE_FAILED) {
 		rc = 1;
 	}
 done:
-	flock(lock, LOCK_UN);
-	close(lock);
+	if (ifs != NULL) {
+		if_freenameindex(ifs);
+	}
+	store_unlock();
 	return rc;
+}
+
+/*
+ * Choose the interface the IPv6 default route goes through, after the IPv4
+ * default route is chosen. It stays as it is while the IPv4 default route
+ * cannot be read or no interface is connected. With no Ethernet interface
+ * at all it is lo0, which stands for none.
+ */
+static void
+elect_v6(void)
+{
+	struct if_nameindex *list = if_nameindex();
+	struct v6if ifs[32];
+	static struct fault fault;
+	struct kroute k;
+	const char *name;
+	int n = 0, best;
+
+	if (list == NULL) {
+		return;
+	}
+	store_lock(false);
+	for (struct if_nameindex *p = list; p->if_index != 0 && n < 32; p++) {
+		if (v6_unit(p->if_name) >= 0) {
+			strlcpy(ifs[n].name, p->if_name, sizeof(ifs[n].name));
+			ifs[n++].connected = connected(p->if_name);
+		}
+	}
+	default_route(&k);
+	best = v6_choose(k.probe == PROBE_FOUND ? k.r.name : "", ifs, n);
+	if (k.probe != PROBE_FAILED && (k.probe != PROBE_FOUND || k.r.name[0] != '\0') && (best >= 0 || n == 0)) {
+		name = n == 0 ? "lo0" : ifs[best].name;
+		fault_log(&fault, name, ip6_default(name));
+	}
+	store_unlock();
+	if_freenameindex(list);
 }
 
 static void
 elect(void)
 {
 	select_gateway(false, NULL, NULL);
+	elect_v6();
+}
+
+/* dhcpc -p: prefer interface name, or automatic selection. */
+static int
+prefer(const char *name, const char *router)
+{
+	int rc = select_gateway(false, name, router);
+
+	if (rc) {
+		warnx("%s", rc == 3 ? "gateway no longer available" : "cannot set default route");
+	} else {
+		elect_v6();
+	}
+	return rc;
+}
+
+/* Start IPv6 on the interface, or try again. */
+static void
+v6_start(void)
+{
+	static struct fault fault;
+	const char *failed = NULL;
+
+	if (!v6_on) {
+		failed = ip6_start(ifname);
+		v6_on = failed == NULL;
+	}
+	fault_log(&fault, ifname, failed);
+}
+
+/* Begin to ask the interface's IPv6 routers in delay ms. */
+static void
+v6_ask(int delay, int64_t now)
+{
+	v6_begin(&ask, ip6_routers(ifindex) > 0, delay, now);
+}
+
+/* Send the question that is due. */
+static void
+v6_timer(int64_t now)
+{
+	static struct fault fault;
+	const char *failed = "ask for IPv6 routers";
+	uint8_t hw[6];
+
+	if (now < v6_next(&ask) || !v6_due(&ask, ip6_routers(ifindex) > 0, now)) {
+		return;
+	}
+	errno = ENXIO;
+	if (get_mac(ifname, hw)) {
+		failed = ip6_ask(ifindex, hw);
+	}
+	fault_log(&fault, ifname, failed);
+}
+
+/* The link went: note the addresses that advertisements gave so far. */
+static void
+old_note(void)
+{
+	struct v6addr cur[V6_ADDRS];
+	int n = ip6_autoconf(ifname, cur, V6_ADDRS);
+
+	old.tries = 0;
+	old.routers = false;
+	if (n < 0) {
+		logmsg("%s: the IPv6 addresses cannot be read: %s", ifname, strerror(errno));
+		old.unread = true;
+	}
+	for (int i = 0; i < n; i++) {
+		int j = 0;
+
+		while (j < old.n && memcmp(&old.addr[j], &cur[i], sizeof(cur[i])) != 0) {
+			j++;
+		}
+		if (j == old.n && j < V6_ADDRS) {
+			old.addr[old.n++] = cur[i];
+		}
+	}
+	if (old.n == V6_ADDRS) {
+		logmsg("%s: more IPv6 addresses than %d are not followed", ifname, V6_ADDRS);
+	}
+}
+
+/*
+ * Remove what IPv6 has from the network before, and ask the routers of
+ * this one: also for one that the kernel knew already, as it goes too.
+ * What fails is tried again.
+ */
+static void
+old_remove(int64_t now)
+{
+	static struct fault addresses, routers;
+	const char *failed;
+	int n;
+
+	for (int i = old.n - 1; i >= 0; i--) {
+		failed = ip6_drop(ifname, &old.addr[i]);
+		fault_log(&addresses, ifname, failed);
+		if (failed == NULL) {
+			old.addr[i] = old.addr[--old.n];
+		}
+	}
+	if (old.routers) {
+		failed = ip6_forget(ifname, ifindex, &n);
+		fault_log(&routers, ifname, failed);
+		old.routers = failed != NULL;
+		if (n > 0) {
+			logmsg("%s: removed %d earlier IPv6 routers", ifname, n);
+		}
+		v6_ask(0, now);
+	}
+	old.at = now + RETRY_MS;
+	if (--old.tries == 0 || (old.n == 0 && !old.routers)) {
+		old.tries = old.n = 0;
+		old.routers = false;
+	}
+}
+
+/* The questions to the router are over: its answer, if there is one, tells the network. */
+static void
+net_known(int64_t now)
+{
+	bool other = lost && !old.unread && network_other(&before, &net);
+
+	arp.left = 0;
+	lost = false;
+	if (!other) {
+		if (old.tries == 0) {
+			old.n = 0;
+		}
+		return;
+	}
+	logmsg("%s: another network; removing %d IPv6 addresses of the earlier one", ifname, old.n);
+	old.routers = true;
+	old.tries = REMOVE_TRIES;
+	old_remove(now);
+}
+
+/*
+ * Lease l is confirmed: ask its router for its hardware address, unless
+ * that is known or asked for already. While the link is down, l tells
+ * nothing about the network that comes.
+ */
+static void
+net_bound(const struct lease *l, int64_t now)
+{
+	if (!cl.link || (net.addr.s_addr == l->addr.s_addr && net.router.s_addr == l->router.s_addr &&
+	    (net.gw_known || arp.left > 0))) {
+		return;
+	}
+	memset(&net, 0, sizeof(net));
+	net.addr = l->addr;
+	net.router = l->router;
+	arp.left = l->router.s_addr != 0 ? ARP_ASKS + 1 : 1;
+	arp.sent = false;
+	arp.at = now;
+}
+
+/* The lease went, and with it the questions to its router. */
+static void
+net_unbound(void)
+{
+	memset(&net, 0, sizeof(net));
+	arp.left = 0;
+}
+
+/*
+ * frame may be the router's answer. After a loss of the link, one that
+ * differs from the earlier router's has to stand until the questions are
+ * over: when the earlier one answers too, the network is the same.
+ */
+static void
+net_answer(const uint8_t *frame, size_t len, int64_t now)
+{
+	struct network n = net;
+
+	if (arp.left == 0 || !arp.sent || !arp_answer(frame, len, mac, net.addr, net.router, n.gw)) {
+		return;
+	}
+	n.gw_known = true;
+	if (!lost || !network_other(&before, &n)) {
+		net = n;
+		net_known(now);
+	} else if (!net.gw_known) {
+		net = n;
+	}
+}
+
+static void
+net_timer(int64_t now)
+{
+	uint8_t frame[ARP_FRAME];
+
+	if (arp.left > 0 && now >= arp.at) {
+		if (--arp.left == 0) {
+			net_known(now);
+			return;
+		}
+		arp.at = now + ARP_MS;
+		arp_ask(frame, mac, net.addr, net.router);
+		if (bpf >= 0 && write(bpf, frame, sizeof(frame)) == (ssize_t)sizeof(frame)) {
+			arp.sent = true;
+		} else if (bpf >= 0) {
+			logmsg("%s: asking for the router: %s", ifname, strerror(errno));
+		}
+	}
+	if (old.tries > 0 && now >= old.at) {
+		old_remove(now);
+	}
+}
+
+/* When net_timer() is to be called next, or INT64_MAX. */
+static int64_t
+net_next(void)
+{
+	int64_t t = arp.left > 0 ? arp.at : INT64_MAX;
+
+	return old.tries > 0 && old.at < t ? old.at : t;
+}
+
+static void
+net_lost(void)
+{
+	if (!lost) {
+		before = net;
+		old.n = 0;
+		old.unread = false;
+	}
+	lost = true;
+	net_unbound();
+	old_note();
+}
+
+/* The interface came or went: nothing is known of its network. */
+static void
+net_reset(void)
+{
+	net_unbound();
+	memset(&old, 0, sizeof(old));
+	lost = false;
+	v6_end(&ask);
+}
+
+/* The system slept since the last call: the uptime stood still. */
+static bool
+slept(void)
+{
+	static int64_t behind = -1;
+	struct timespec ts;
+	int64_t was = behind;
+
+	clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+	behind = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 - uptime();
+	return was >= 0 && behind - was >= SLEPT_MS;
 }
 
 /* What the client asks of the interface and the system. */
@@ -1225,6 +1572,12 @@ io_open(void *ctx)
 	ifindex = if_nametoindex(ifname);
 	bpf_close();
 	bpf_open();
+	net_reset();
+	v6_on = false;
+	v6_start();
+	if (link_now(ifname)) {
+		v6_ask(V6_FIRST_MS, uptime());
+	}
 }
 
 static void
@@ -1232,6 +1585,7 @@ io_close(void *ctx)
 {
 	(void)ctx;
 	bpf_close();
+	net_reset();
 }
 
 static void
@@ -1268,12 +1622,46 @@ remove_addr(const struct lease *l)
 	return false;
 }
 
-/* Every RETRY_MS while rec could not be written or has addresses to remove. */
+/*
+ * Take the lock of the interface that the client follows. When it cannot be
+ * asked for, dhcpc goes on and asks again; an ordinary user's ends.
+ */
+static void
+lock_interface(int tries)
+{
+	static struct fault fault;
+	enum claim c;
+
+	while ((c = store_claim(ifname)) == CLAIM_HELD && --tries > 0) {
+		nap(100);
+	}
+	if (c == CLAIM_HELD) {
+		logmsg("%s: another dhcpc runs for it", ifname);
+		exit(once ? 1 : 0);
+	}
+	if (c == CLAIM_FAILED && (errno == EACCES || errno == EPERM)) {
+		err(1, "%s", ifname);
+	}
+	unlocked = c == CLAIM_FAILED;
+	fault_log(&fault, ifname, unlocked ? "goes on without a lock" : NULL);
+}
+
+/* What is to be tried again every RETRY_MS. */
+static bool
+unfinished(void)
+{
+	return rec_dirty || resolv_dirty || unlocked || rec.nremove > 0 || store_spilled();
+}
+
+/* Every RETRY_MS while unfinished(). */
 static void
 retry(int64_t now)
 {
 	bool changed = false;
 
+	if (unlocked) {
+		lock_interface(1);
+	}
 	for (int i = rec.nremove - 1; i >= 0; i--) {
 		struct addrmask a = rec.remove[i];
 		enum addrstate st;
@@ -1290,6 +1678,10 @@ retry(int64_t now)
 	}
 	if (changed || rec_dirty) {
 		save();
+	}
+	store_flush();
+	if (resolv_dirty) {
+		elect_wanted = true;
 	}
 	retry_at = now + RETRY_MS;
 }
@@ -1317,6 +1709,7 @@ io_apply(void *ctx, const struct lease *old, const struct lease *l)
 		return false;
 	}
 	if (moved) {
+		net_unbound();
 		remove_addr(old);
 		rec.has_lease = false;
 	} else if (remasked) {
@@ -1347,6 +1740,7 @@ io_apply(void *ctx, const struct lease *old, const struct lease *l)
 	record_lease(&rec, l, L_CONFIRMED);
 	save();
 	elect();
+	net_bound(l, uptime());
 	return true;
 }
 
@@ -1363,6 +1757,7 @@ static void
 io_drop(void *ctx, const struct lease *l)
 {
 	(void)ctx;
+	net_unbound();
 	remove_addr(l);
 	rec.has_lease = false;
 	save();
@@ -1423,6 +1818,22 @@ attach_now(int64_t now)
 }
 
 static void
+link_changed(bool up, int64_t now)
+{
+	if (cl.state == C_GONE) {
+		return;
+	}
+	if (up) {
+		v6_start();
+		v6_ask(V6_FIRST_MS, now);
+	} else {
+		v6_end(&ask);
+		net_lost();
+	}
+	client_link(&cl, up, now);
+}
+
+static void
 worker_event(const char *name, uint32_t code)
 {
 	int64_t now = uptime();
@@ -1444,7 +1855,7 @@ worker_event(const char *name, uint32_t code)
 	case KEV_DL_LINK_ON:
 	case KEV_DL_LINK_OFF:
 		if (mine) {
-			client_link(&cl, code == KEV_DL_LINK_ON, now);
+			link_changed(code == KEV_DL_LINK_ON, now);
 		}
 		elect_wanted = true;
 		break;
@@ -1480,7 +1891,13 @@ check_interface(int64_t now, bool full)
 		}
 		bool up = link_now(ifname);
 		if (up != cl.link) {
-			client_link(&cl, up, now);
+			link_changed(up, now);
+		}
+		if (!v6_on) {
+			v6_start();
+			if (v6_on && cl.link) {
+				v6_ask(V6_FIRST_MS, now);
+			}
 		}
 		elect_wanted = true;
 	}
@@ -1514,6 +1931,8 @@ read_bpf(void)
 			}
 			checked = true;
 			client_reply(&cl, &l, bpf_client_gen, uptime());
+		} else {
+			net_answer(p + bh->bh_hdrlen, bh->bh_caplen, uptime());
 		}
 		p += BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
 	}
@@ -1531,12 +1950,17 @@ run(int64_t until)
 			return;
 		}
 		int64_t wake = client_next(&cl);
-		bool pending = rec_dirty || rec.nremove > 0;
 		if (wake > checked + CHECK_MS) {
 			wake = checked + CHECK_MS;
 		}
-		if (pending && wake > retry_at) {
+		if (unfinished() && wake > retry_at) {
 			wake = retry_at;
+		}
+		if (wake > v6_next(&ask)) {
+			wake = v6_next(&ask);
+		}
+		if (wake > net_next()) {
+			wake = net_next();
 		}
 		if (until != 0 && wake > until) {
 			wake = until;
@@ -1583,9 +2007,14 @@ run(int64_t until)
 			read_bpf();
 		}
 		client_timer(&cl, now);
-		if ((rec_dirty || rec.nremove > 0) && now >= retry_at) {
+		if (slept() && cl.state != C_GONE && cl.link) {
+			v6_ask(0, now);
+		}
+		net_timer(now);
+		v6_timer(now);
+		if (unfinished() && now >= retry_at) {
 			retry(now);
-		} else if (!rec_dirty && rec.nremove == 0) {
+		} else if (!unfinished()) {
 			retry_at = now + RETRY_MS;
 		}
 		if (elect_wanted) {
@@ -1669,6 +2098,9 @@ take_over(int64_t now)
 		save();
 		subnet_ensure(&p.l);
 		client_adopt(&cl, &p.l, mac, p.status, now);
+		if (cl.link && cl.status == L_CONFIRMED) {
+			net_bound(&p.l, now);
+		}
 		elect();
 		return true;
 	}
@@ -1680,58 +2112,33 @@ take_over(int64_t now)
 	return false;
 }
 
-/* The lock that a worker holds for its interface while it runs. */
-static int
-lock_interface(const char *name)
-{
-	char path[64];
-	int fd;
-
-	mkdir(STATE_DIR, 0755);
-	snprintf(path, sizeof(path), STATE_DIR "/%s.lock", name);
-	fd = open(path, O_RDWR | O_CREAT, 0644);
-	if (fd < 0) {
-		return -1;
-	}
-	for (int i = 0; i < 30; i++) {
-		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-			return fd;
-		}
-		nap(100);
-	}
-	close(fd);
-	return -1;
-}
-
-/* A worker holds name's lock. */
-static bool
-worker_running(const char *name)
-{
-	char path[64];
-	bool held;
-	int fd;
-
-	snprintf(path, sizeof(path), STATE_DIR "/%s.lock", name);
-	fd = open(path, O_RDWR | O_CREAT, 0644);
-	if (fd < 0) {
-		return false;
-	}
-	held = flock(fd, LOCK_EX | LOCK_NB) != 0;
-	close(fd);
-	return held;
-}
-
-/* dhcpc -a: a dhcpc for each Ethernet interface, now and as they appear. */
+/*
+ * dhcpc -a: a dhcpc for each Ethernet interface, now and as they appear.
+ * While the locks do not tell whether one runs, each is started once.
+ */
 static void
 start_worker(const char *name)
 {
-	if (strncmp(name, "en", 2) != 0 || name[2] < '0' || name[2] > '9' || worker_running(name)) {
+	static char started[32][IFNAMSIZ];
+	enum claim c;
+	int i = 0;
+
+	if (v6_unit(name) < 0 || (c = store_claimed(name)) == CLAIM_HELD) {
+		return;
+	}
+	while (i < 32 && started[i][0] != '\0' && strcmp(started[i], name) != 0) {
+		i++;
+	}
+	if (c == CLAIM_FAILED && (i == 32 || started[i][0] != '\0')) {
 		return;
 	}
 	pid_t pid = fork();
 	if (pid == 0) {
 		execl("/sbin/dhcpc", "dhcpc", "-t", "30", name, (char *)NULL);
 		_exit(127);
+	}
+	if (pid > 0 && i < 32) {
+		strlcpy(started[i], name, sizeof(started[i]));
 	}
 }
 
@@ -1758,17 +2165,26 @@ supervisor_event(const char *name, uint32_t code)
 	}
 }
 
+/* Take the lock of dhcpc -a, or go on and ask again at the next scan. */
+static void
+lock_supervisor(void)
+{
+	static struct fault fault;
+	enum claim c = store_claim(".supervisor");
+
+	if (c == CLAIM_HELD) {
+		errx(0, "dhcpc -a runs already");
+	}
+	if (c == CLAIM_FAILED && (errno == EACCES || errno == EPERM)) {
+		err(1, "dhcpc -a");
+	}
+	fault_log(&fault, "dhcpc -a", c == CLAIM_FAILED ? "goes on without a lock" : NULL);
+}
+
 static void
 supervise(void)
 {
-	int lock;
-
-	mkdir(STATE_DIR, 0755);
-	lock = open(STATE_DIR "/.supervisor", O_RDWR | O_CREAT, 0644);
-	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
-		errx(0, "dhcpc -a runs already");
-	}
-	fcntl(lock, F_SETFD, FD_CLOEXEC);
+	lock_supervisor();
 	signal(SIGCHLD, SIG_IGN);
 	kev_open();
 	if (kev < 0) {
@@ -1782,6 +2198,7 @@ supervise(void)
 			kev_read(supervisor_event);
 		}
 		if (uptime() - scanned >= CHECK_MS) {
+			lock_supervisor();
 			start_workers();
 			scanned = uptime();
 		}
@@ -1799,9 +2216,9 @@ usage(void)
 int
 main(int argc, char **argv)
 {
-	bool once = false, all = false;
+	bool all = false;
 	int wait = 30;
-	int ch, lock;
+	int ch;
 
 	if (argc == 2 && !strcmp(argv[1], "-P")) {
 		return select_gateway(true, NULL, NULL);
@@ -1810,11 +2227,7 @@ main(int argc, char **argv)
 		if ((argc == 4 && !strcmp(argv[2], "auto")) || strlen(argv[2]) >= IFNAMSIZ) {
 			usage();
 		}
-		int rc = select_gateway(false, argv[2], argc == 4 ? argv[3] : NULL);
-		if (rc) {
-			warnx("%s", rc == 3 ? "gateway no longer available" : "cannot set default route");
-		}
-		return rc;
+		return prefer(argv[2], argc == 4 ? argv[3] : NULL);
 	}
 
 	while ((ch = getopt(argc, argv, "1at:")) != -1) {
@@ -1850,13 +2263,7 @@ main(int argc, char **argv)
 	if (strlen(ifname) >= IFNAMSIZ) {
 		usage();
 	}
-	lock = lock_interface(ifname);
-	if (lock < 0) {
-		if (once) {
-			errx(1, "%s: another dhcpc runs for it", ifname);
-		}
-		errx(0, "%s: another dhcpc runs for it", ifname);
-	}
+	lock_interface(30);
 	kev_open();
 	for (int i = 0; !get_mac(ifname, mac); i++) {
 		if (i == 10) {

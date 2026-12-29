@@ -42,4 +42,13 @@ size_t msg_build(uint8_t out[MSG_FRAME_MAX], const struct csend *m, const uint8_
  */
 bool msg_parse(const uint8_t *frame, size_t len, uint32_t xid, const uint8_t mac[6], struct lease *l);
 
+#define ARP_FRAME       42
+
+/* An ARP request from mac at address from for the hardware address of to, broadcast, into out. */
+void arp_ask(uint8_t out[ARP_FRAME], const uint8_t mac[6], struct in_addr from, struct in_addr to);
+
+/* frame, len bytes, is to's answer to that request: its hardware address into hw. */
+bool arp_answer(const uint8_t *frame, size_t len, const uint8_t mac[6], struct in_addr from, struct in_addr to,
+    uint8_t hw[6]);
+
 #endif
