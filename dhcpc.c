@@ -44,7 +44,14 @@
  * name servers, and mDNSResponder, which resolves names, is told. Every
  * dhcpc chooses again when a lease starts or ends, and when an
  * interface's link or flags change. With no interface to choose, the
- * default route dhcpc set goes and resolv.conf has no name servers.
+ * default route dhcpc set goes and resolv.conf has no name servers. A
+ * router outside its lease's subnet is not used.
+ *
+ * Each other connected interface with a lease and a router has a default
+ * route that counts on this interface only, so that answers from its
+ * address leave by it. It goes with the lease and the link. A dhcpc that
+ * is stopped removes its own, and any other sets it again while the lease
+ * lasts, as after -1.
  *
  * It starts IPv6 on the interface too. When the link comes up, it asks the
  * IPv6 routers for an advertisement, from which the kernel makes addresses
@@ -148,6 +155,8 @@ static uint8_t *bpfbuf;
 static FILE *logfile;
 static bool foreground = true;
 static bool once;                /* -1 */
+static int stop_pipe[2];
+static bool stopping;           /* a signal asks dhcpc to end */
 static int kev = -1;
 static int sink = -1;           /* port 68, so that unicast replies do not draw port unreachables */
 static unsigned int bpf_gen;    /* counts BPF's opens and closes */
@@ -563,21 +572,39 @@ set_addr(const struct lease *l)
 	return ok;
 }
 
-/* Change the default route to go through the router on interface name, or add it. */
+/* Log a default route that cannot be set or removed: once, then once an hour until one is set. */
 static bool
-set_default_route(struct in_addr router, const char *name)
+route_log(const struct droute *r, bool scoped, bool set, bool ok)
 {
-	struct {
+	static int64_t next[2][32];
+	int64_t *at = &next[scoped][r->ifindex % 32], now = uptime();
+	int e = errno;
+
+	if (!ok && (*at == 0 || now >= *at)) {
+		logmsg("%s: %sdefault route: %s", r->name, scoped ? "scoped " : "", strerror(e));
+		*at = now + 3600000;
+	} else if (ok && set) {
+		*at = 0;
+	}
+	return ok;
+}
+
+/*
+ * Change the default route to go through r, or add it. A scoped one counts
+ * on r's interface only. Without a router in r only the interface changes.
+ */
+static bool
+put_default_route(const struct droute *r, bool scoped)
+{
+	struct rtset {
 		struct rt_msghdr rtm;
 		struct sockaddr_in dst, gw, mask;
 		struct sockaddr_dl ifp;
 	} msg;
-	int s = socket(PF_ROUTE, SOCK_RAW, AF_INET);
-	unsigned int index = if_nametoindex(name);
+	int s = socket(PF_ROUTE, SOCK_RAW, AF_INET), e;
 	bool ok = false;
 
-	if (s < 0 || router.s_addr == 0 || index == 0) {
-		if (s >= 0) close(s);
+	if (s < 0) {
 		return false;
 	}
 	for (int type = RTM_CHANGE;; type = RTM_ADD) {
@@ -586,26 +613,30 @@ set_default_route(struct in_addr router, const char *name)
 		msg.rtm.rtm_msglen = sizeof(msg);
 		msg.rtm.rtm_version = RTM_VERSION;
 		msg.rtm.rtm_type = (u_char)type;
-		msg.rtm.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC;
+		msg.rtm.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC | (scoped ? RTF_IFSCOPE : 0);
+		msg.rtm.rtm_index = scoped ? (u_short)r->ifindex : 0;
 		msg.rtm.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK | RTA_IFP;
 		msg.rtm.rtm_seq = 1;
 		msg.rtm.rtm_pid = getpid();
 		msg.dst = sin_of(any);
-		msg.gw = sin_of(router);
+		msg.gw = sin_of(r->router);
 		msg.mask = sin_of(any);
 		msg.ifp.sdl_len = sizeof(msg.ifp);
 		msg.ifp.sdl_family = AF_LINK;
-		msg.ifp.sdl_index = (u_short)index;
-		if (write(s, &msg, sizeof(msg)) >= 0) {
-			ok = true;
-			break;
+		msg.ifp.sdl_index = (u_short)r->ifindex;
+		if (r->router.s_addr == 0) {
+			msg.rtm.rtm_addrs &= ~RTA_GATEWAY;
+			msg.rtm.rtm_msglen -= sizeof(msg.gw);
+			memmove((uint8_t *)&msg + offsetof(struct rtset, gw), &msg.mask, sizeof(msg.mask) + sizeof(msg.ifp));
 		}
-		if (errno != ESRCH || type == RTM_ADD) {
-			logmsg("default route: %s", strerror(errno));
+		ok = write(s, &msg, msg.rtm.rtm_msglen) >= 0;
+		if (ok || errno != ESRCH || type == RTM_ADD) {
 			break;
 		}
 	}
+	e = errno;
 	close(s);
+	errno = e;
 	return ok;
 }
 
@@ -903,7 +934,7 @@ route_get(struct in_addr dst, struct in_addr mask, unsigned int index, struct rt
 		struct rt_msghdr rtm;
 		uint8_t space[512];
 	} msg;
-	struct sockaddr_in d = sin_of(dst), m = sin_of(mask);
+	struct sockaddr_in d = sin_of(dst), m = sin_of(mask), a = sin_of((struct in_addr){ 0 });
 	struct timeval tv = { 1, 0 };
 	pid_t pid = getpid();
 	enum probe found = PROBE_FAILED;
@@ -917,14 +948,15 @@ route_get(struct in_addr dst, struct in_addr mask, unsigned int index, struct rt
 	memset(&msg, 0, sizeof(msg));
 	msg.rtm.rtm_version = RTM_VERSION;
 	msg.rtm.rtm_type = RTM_GET;
-	msg.rtm.rtm_addrs = RTA_DST | RTA_NETMASK;
+	msg.rtm.rtm_addrs = RTA_DST | RTA_NETMASK | RTA_IFA;
 	msg.rtm.rtm_flags = index != 0 ? RTF_IFSCOPE : 0;
 	msg.rtm.rtm_index = (u_short)index;
 	msg.rtm.rtm_seq = 2;
 	msg.rtm.rtm_pid = pid;
 	memcpy(msg.space, &d, sizeof(d));
 	memcpy(msg.space + sizeof(d), &m, sizeof(m));
-	msg.rtm.rtm_msglen = (u_short)(sizeof(msg.rtm) + sizeof(d) + sizeof(m));
+	memcpy(msg.space + sizeof(d) + sizeof(m), &a, sizeof(a));
+	msg.rtm.rtm_msglen = (u_short)(sizeof(msg.rtm) + sizeof(d) + sizeof(m) + sizeof(a));
 	if (write(s, &msg, msg.rtm.rtm_msglen) < 0) {
 		found = errno == ESRCH ? PROBE_NONE : PROBE_FAILED;
 		close(s);
@@ -942,13 +974,13 @@ route_get(struct in_addr dst, struct in_addr mask, unsigned int index, struct rt
 			found = msg.rtm.rtm_errno == ESRCH ? PROBE_NONE : PROBE_FAILED;
 			break;
 		}
-		uint8_t a[RT_ADDRS][16];
+		uint8_t sa[RT_ADDRS][16];
 
 		found = PROBE_FOUND;
 		g->rtm = msg.rtm;
-		rt_addrs(msg.space, (size_t)n - sizeof(msg.rtm), (unsigned int)msg.rtm.rtm_addrs, a);
+		rt_addrs(msg.space, (size_t)n - sizeof(msg.rtm), (unsigned int)msg.rtm.rtm_addrs, sa);
 		for (int bit = 0; bit < RT_ADDRS && bit < RTAX_MAX; bit++) {
-			memcpy(&g->sa[bit], a[bit], sizeof(g->sa[bit]));
+			memcpy(&g->sa[bit], sa[bit], sizeof(g->sa[bit]));
 		}
 		break;
 	}
@@ -956,24 +988,46 @@ route_get(struct in_addr dst, struct in_addr mask, unsigned int index, struct rt
 	return found;
 }
 
-/* The kernel's default route: its IPv4 gateway, or 0 if it has none, and its interface. */
+/*
+ * The default route that counts on the interface with index: its scoped
+ * one, or the general one if that goes through it. With index 0 the
+ * general one, unless a scoped one on the same interface hides it.
+ */
 static void
-default_route(struct kroute *k)
+default_on(unsigned int index, struct kroute *k)
 {
+	const int scoped = RTF_IFSCOPE | RTF_GATEWAY | RTF_STATIC;
 	struct rtget g;
 
 	memset(k, 0, sizeof(*k));
-	k->probe = route_get((struct in_addr){ 0 }, (struct in_addr){ 0 }, 0, &g);
+	k->probe = route_get((struct in_addr){ 0 }, (struct in_addr){ 0 }, index, &g);
 	if (k->probe != PROBE_FOUND) {
 		return;
 	}
 	if (g.sa[RTAX_GATEWAY].sin_family == AF_INET) {
 		k->r.router = g.sa[RTAX_GATEWAY].sin_addr;
+		k->scoped = (g.rtm.rtm_flags & scoped) == scoped;
+	}
+	if (g.sa[RTAX_IFA].sin_family == AF_INET) {
+		k->source = g.sa[RTAX_IFA].sin_addr;
 	}
 	k->r.ifindex = g.rtm.rtm_index;
 	if (if_indextoname(k->r.ifindex, k->r.name) == NULL) {
 		k->r.name[0] = '\0';
 	}
+}
+
+static void
+default_route(struct kroute *k)
+{
+	default_on(0, k);
+}
+
+/* k's interface no longer has the address that is k's source. */
+static bool
+source_gone(const struct kroute *k)
+{
+	return k->probe == PROBE_FOUND && k->source.s_addr != 0 && addr_state(k->r.name, k->source) == ADDR_ABSENT;
 }
 
 /* l's subnet route, scoped to the interface, is there. */
@@ -1000,9 +1054,9 @@ subnet_ensure(const struct lease *l)
 	}
 }
 
-/* Remove the default route, which goes through gw: true if it is gone. */
+/* Remove the default route r, or the scoped one: true if it is gone. */
 static bool
-delete_default_route(struct in_addr gw)
+delete_default_route(const struct droute *r, bool scoped)
 {
 	struct {
 		struct rt_msghdr rtm;
@@ -1019,19 +1073,61 @@ delete_default_route(struct in_addr gw)
 	msg.rtm.rtm_msglen = sizeof(msg);
 	msg.rtm.rtm_version = RTM_VERSION;
 	msg.rtm.rtm_type = RTM_DELETE;
-	msg.rtm.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC;
+	msg.rtm.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC | (scoped ? RTF_IFSCOPE : 0);
+	msg.rtm.rtm_index = scoped ? (u_short)r->ifindex : 0;
 	msg.rtm.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
 	msg.rtm.rtm_seq = 3;
 	msg.rtm.rtm_pid = getpid();
 	msg.dst = sin_of(any);
-	msg.gw = sin_of(gw);
+	msg.gw = sin_of(r->router);
 	msg.mask = sin_of(any);
 	ok = write(s, &msg, sizeof(msg)) >= 0 || errno == ESRCH;
-	if (!ok) {
-		logmsg("default route: %s", strerror(errno));
-	}
+	route_log(r, scoped, false, ok);
 	close(s);
 	return ok;
+}
+
+/*
+ * Make r the general default route. A scoped one on r's interface, or on
+ * that of the present one, would hide it and goes first. While the present
+ * one is on another interface, the kernel may find the router through this
+ * route alone and refuse the change: then the interface is changed first.
+ * If the router cannot follow, the route goes back, or goes when its own
+ * router is out of reach there too.
+ */
+static bool
+set_default_route(const struct droute *r)
+{
+	struct droute to = *r, back;
+	struct kroute k;
+	bool ok;
+
+	if (r->router.s_addr == 0) {
+		return false;
+	}
+	default_on(r->ifindex, &k);
+	if (k.scoped && !delete_default_route(&k.r, true)) {
+		return false;
+	}
+	default_route(&k);
+	if (k.scoped) {
+		if (!delete_default_route(&k.r, true)) {
+			return false;
+		}
+		default_route(&k);
+	}
+	back = k.r;
+	to.router.s_addr = back.router.s_addr = 0;
+	ok = put_default_route(r, false);
+	if (!ok && errno == EADDRINUSE && put_default_route(&to, false)) {
+		ok = put_default_route(r, false);
+		route_log(r, false, true, ok);
+		if (!ok && (source_gone(&k) || !put_default_route(&back, false))) {
+			delete_default_route(&k.r, false);
+		}
+		return ok;
+	}
+	return route_log(r, false, true, ok);
 }
 
 static bool
@@ -1056,9 +1152,67 @@ restore_default_route(const struct kroute *before, const struct droute *target, 
 	if (now->probe == PROBE_FOUND && !route_matches(now, target)) {
 		return false;
 	}
-	ok = old ? set_default_route(old->router, old->name) : target && delete_default_route(target->router);
+	ok = old ? set_default_route(old) : target && delete_default_route(target, false);
 	default_route(now);
 	return now->probe == PROBE_FAILED ? ok : route_matches(now, old);
+}
+
+/* l's router is not in l's subnet. */
+static bool
+offlink(const struct lease *l)
+{
+	return l->router.s_addr != 0 && ((l->router.s_addr ^ l->addr.s_addr) & l->mask.s_addr) != 0;
+}
+
+/*
+ * Give each interface that needs one its scoped default route, and remove
+ * dhcpc's others: those on an interface with a lease of dhcpc's, or whose
+ * source address is gone. The interface of the general one needs none.
+ * While a found address is asked for, or the lease's router is not in its
+ * subnet, the route stays.
+ */
+static void
+scope_routes(void)
+{
+	struct if_nameindex *ifs = if_nameindex();
+	uint8_t hw[6];
+
+	if (!store_lock(false) && (errno == EACCES || errno == EPERM)) {
+		goto done;
+	}
+	for (struct if_nameindex *p = ifs; p != NULL && p->if_index != 0; p++) {
+		const char *name = p->if_name;
+		struct droute want = { .ifindex = p->if_index };
+		struct kroute k;
+		struct record r;
+		bool leased, current;
+
+		if (v6_unit(name) < 0) {
+			continue;
+		}
+		leased = read_state(name, &r) && r.has_lease && r.ifindex == p->if_index;
+		default_on(p->if_index, &k);
+		if (k.probe == PROBE_FAILED || (k.probe == PROBE_FOUND && !k.scoped)) {
+			continue;
+		}
+		current = leased && get_mac(name, hw) &&
+		    record_current(&r, hw, p->if_index, has_addr(name, r.l.addr), uptime()) && connected(name);
+		if (current && r.status != L_FOUND && r.l.router.s_addr != 0 && !offlink(&r.l)) {
+			strlcpy(want.name, name, sizeof(want.name));
+			want.router = r.l.router;
+			if (!route_matches(&k, &want) || source_gone(&k)) {
+				route_log(&want, true, true, put_default_route(&want, true));
+			}
+		} else if (k.scoped && (source_gone(&k) ||
+		    (leased && !(current && (r.status == L_FOUND || offlink(&r.l)))))) {
+			delete_default_route(&k.r, true);
+		}
+	}
+done:
+	store_unlock();
+	if (ifs != NULL) {
+		if_freenameindex(ifs);
+	}
 }
 
 /*
@@ -1079,10 +1233,11 @@ select_gateway(bool list, const char *request, const char *gateway)
 	struct marker was, m;
 	struct droute win;
 	struct kroute k, after;
+	struct record held;
 	struct eplan ep;
 	struct if_nameindex *ifs = NULL;
 	int n = 0, ns = 0, best;
-	bool known, found = false, unrecorded = false;
+	bool known, found = false, stay = false, unrecorded = false;
 	char previous[IFNAMSIZ] = { 0 };
 	int rc = 0, preferred = -1;
 	static struct fault fault;
@@ -1124,13 +1279,13 @@ select_gateway(bool list, const char *request, const char *gateway)
 		    !record_current(&recs[n], hw, p->if_index, has_addr(name, recs[n].l.addr), now)) {
 			continue;
 		}
-		found |= recs[n].status == L_FOUND;
 		strlcpy(names[n], name, sizeof(names[n]));
 		strlcpy(covered[n].name, name, sizeof(covered[n].name));
 		covered[n].addr = recs[n].l.addr;
 		cand[n].unit = v6_unit(name);
-		cand[n].router = recs[n].l.router.s_addr != 0;
+		cand[n].router = recs[n].l.router.s_addr != 0 && !offlink(&recs[n].l);
 		cand[n].connected = connected(name);
+		found |= recs[n].status == L_FOUND;
 		cand[n].confirmed = recs[n].status == L_CONFIRMED;
 		n++;
 	}
@@ -1174,7 +1329,18 @@ select_gateway(bool list, const char *request, const char *gateway)
 		}
 	}
 	default_route(&k);
-	best = preferred >= 0 ? preferred : elect_choose(cand, n);
+	if (k.scoped && read_state(k.r.name, &held) && held.has_lease && delete_default_route(&k.r, true)) {
+		default_route(&k);
+	}
+	/* A renewal with a router that is not used does not end what the interface has. */
+	for (int i = 0; i < n; i++) {
+		if (cand[i].connected && offlink(&recs[i].l) &&
+		    (k.probe == PROBE_FAILED || recs[i].ifindex == k.r.ifindex)) {
+			found = true;
+			stay |= cand[i].confirmed && !source_gone(&k);
+		}
+	}
+	best = preferred >= 0 ? preferred : stay ? -1 : elect_choose(cand, n);
 	memset(&win, 0, sizeof(win));
 	if (best >= 0) {
 		strlcpy(win.name, names[best], sizeof(win.name));
@@ -1196,8 +1362,8 @@ select_gateway(bool list, const char *request, const char *gateway)
 		rc = 1;
 		goto undo_preference;
 	}
-	if ((ep.set && !set_default_route(win.router, win.name)) ||
-	    (ep.remove && !delete_default_route(k.r.router))) {
+	if (((ep.set || (route_matches(&k, target) && source_gone(&k))) && !set_default_route(&win)) ||
+	    (ep.remove && !delete_default_route(&k.r, false))) {
 		rc = 4;
 		goto undo_marker;
 	}
@@ -1292,6 +1458,7 @@ static void
 elect(void)
 {
 	select_gateway(false, NULL, NULL);
+	scope_routes();
 	elect_v6();
 }
 
@@ -1301,6 +1468,7 @@ prefer(const char *name, const char *router)
 {
 	int rc = select_gateway(false, name, router);
 
+	scope_routes();
 	if (rc) {
 		warnx("%s", rc == 3 ? "gateway no longer available" : "cannot set default route");
 	} else {
@@ -1595,6 +1763,23 @@ io_send(void *ctx, const struct csend *m)
 	send_msg(m);
 }
 
+/* Remove the interface's scoped default route, if it is dhcpc's: with a lease there, or without its source address. */
+static void
+release_scope(bool leased)
+{
+	struct kroute k;
+
+	if (ifindex == 0) {
+		return;
+	}
+	store_lock(false);
+	default_on(ifindex, &k);
+	if (k.scoped && (leased || source_gone(&k))) {
+		delete_default_route(&k.r, true);
+	}
+	store_unlock();
+}
+
 /*
  * Remove l's subnet route and address. An address that stays, or whose
  * absence cannot be read, is kept in rec and tried again every RETRY_MS
@@ -1607,6 +1792,7 @@ remove_addr(const struct lease *l)
 	bool kept;
 	char a[16];
 
+	release_scope(true);
 	subnet_route(RTM_DELETE, l);
 	del_addr(l->addr);
 	st = addr_state(ifname, l->addr);
@@ -1680,7 +1866,7 @@ retry(int64_t now)
 		save();
 	}
 	store_flush();
-	if (resolv_dirty) {
+	if (changed || resolv_dirty) {
 		elect_wanted = true;
 	}
 	retry_at = now + RETRY_MS;
@@ -1739,6 +1925,9 @@ io_apply(void *ctx, const struct lease *old, const struct lease *l)
 	subnet_ensure(l);
 	record_lease(&rec, l, L_CONFIRMED);
 	save();
+	if (offlink(l) && (old == NULL || old->router.s_addr != l->router.s_addr)) {
+		logmsg("%s: router %s is not in the lease's subnet; it is not used", ifname, inet_ntoa(l->router));
+	}
 	elect();
 	net_bound(l, uptime());
 	return true;
@@ -1938,7 +2127,28 @@ read_bpf(void)
 	}
 }
 
-/* Run the client: until it has a lease or until passes, or with until 0 for ever. */
+static void
+stop(int sig)
+{
+	int e = errno;
+
+	(void)sig;
+	(void)!write(stop_pipe[1], "", 1);
+	errno = e;
+}
+
+/* From now on SIGTERM and SIGINT end run(), SIGINT unless it is ignored. */
+static void
+watch_stop(void)
+{
+	if (pipe(stop_pipe) != 0 || fcntl(stop_pipe[1], F_SETFL, O_NONBLOCK) != 0 ||
+	    signal(SIGTERM, stop) == SIG_ERR ||
+	    (signal(SIGINT, SIG_IGN) != SIG_IGN && signal(SIGINT, stop) == SIG_ERR)) {
+		err(1, "signals");
+	}
+}
+
+/* Run the client: until it has a lease or until passes, or with until 0 until it is stopped. */
 static void
 run(int64_t until)
 {
@@ -1966,8 +2176,8 @@ run(int64_t until)
 			wake = until;
 		}
 		int ms = wake > now ? (int)(wake - now) : 0;
-		struct pollfd p[3];
-		nfds_t n = 0;
+		struct pollfd p[4] = { { stop_pipe[0], POLLIN, 0 } };
+		nfds_t n = 1;
 		int ki = -1, bi = -1, si = -1;
 		unsigned int gen = bpf_gen;
 		if (kev >= 0) {
@@ -1983,9 +2193,11 @@ run(int64_t until)
 			p[n++] = (struct pollfd){ sink, POLLIN, 0 };
 		}
 		bool ready = false;
-		if (n == 0) {
-			nap(ms);
-		} else if (poll(p, n, ms) > 0) {
+		if (poll(p, n, ms) > 0) {
+			if (p[0].revents) {
+				stopping = true;
+				return;
+			}
 			if (ki >= 0 && p[ki].revents) {
 				kev_read(worker_event);
 			}
@@ -2218,7 +2430,7 @@ main(int argc, char **argv)
 {
 	bool all = false;
 	int wait = 30;
-	int ch;
+	int ch, null;
 
 	if (argc == 2 && !strcmp(argv[1], "-P")) {
 		return select_gateway(true, NULL, NULL);
@@ -2263,6 +2475,8 @@ main(int argc, char **argv)
 	if (strlen(ifname) >= IFNAMSIZ) {
 		usage();
 	}
+	while ((null = open("/dev/null", O_RDWR)) >= 0 && null <= 2) {
+	}
 	lock_interface(30);
 	kev_open();
 	for (int i = 0; !get_mac(ifname, mac); i++) {
@@ -2272,6 +2486,7 @@ main(int argc, char **argv)
 		nap(200);
 	}
 	sink_open();
+	watch_stop();
 	client_init(&cl, &io_ops, NULL);
 	if (!take_over(uptime())) {
 		client_attach(&cl, mac, uptime());
@@ -2279,6 +2494,10 @@ main(int argc, char **argv)
 
 	/* The first lease, within about `wait` seconds. */
 	run(uptime() + (int64_t)(wait > 0 ? wait : 1) * 1000);
+	if (stopping) {
+		release_scope(!unlocked && rec.has_lease);
+		return once && !cl.bound_once;
+	}
 	if (!cl.bound_once && once) {
 		errx(1, "%s: no DHCP lease", ifname);
 	} else if (!cl.bound_once) {
@@ -2298,16 +2517,14 @@ main(int argc, char **argv)
 	}
 	setsid();
 	chdir("/");
-	int null = open("/dev/null", O_RDWR);
 	if (null >= 0) {
 		dup2(null, 0);
 		dup2(null, 1);
 		dup2(null, 2);
-		if (null > 2) {
-			close(null);
-		}
+		close(null);
 	}
 	foreground = false;
 	run(0);
+	release_scope(!unlocked && rec.has_lease);
 	return 0;
 }

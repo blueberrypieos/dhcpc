@@ -1,3 +1,22 @@
+dhcpc (7) blueberry-pie-os; urgency=medium
+
+  * Give each connected interface with a lease and a router a default route
+    of its own, except the one with the general default route. Answers
+    leave by the interface that a connection came in on. The route goes
+    with the lease and the link.
+  * Move the general default route by changing it, without a gap.
+  * Give the default route the new address as its source when the address
+    changes and the router stays the same.
+  * Do not use a router outside the lease's subnet. The default route that
+    the interface has stays.
+  * End in order on SIGTERM and SIGINT. dhcpc -1 returns 1 when it is
+    stopped before a lease comes.
+  * On an upgrade, wait up to 30 seconds for the old clients. Start each
+    client in any case, once its old process has ended.
+  * Log a default route that cannot be set once an hour.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 01:59:00 +0000
+
 dhcpc (6) blueberry-pie-os; urgency=medium
 
   * Add ip6config, which starts and stops IPv6 on an interface.

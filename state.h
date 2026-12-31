@@ -167,7 +167,11 @@ bool marker_owns(const struct marker *m, struct in_addr gw, unsigned int ifindex
 
 void rt_addrs(const uint8_t *p, size_t n, unsigned int addrs, uint8_t out[RT_ADDRS][16]);
 
-/* The kernel's default route, as RTM_GET found it; r.router is 0 if it has no IPv4 gateway. */
+/*
+ * A default route of the kernel's, as RTM_GET found it; r.router is 0 if
+ * it has no IPv4 gateway. source is the address that connections through
+ * it get. scoped says it is a static one that counts on its interface only.
+ */
 enum probe {
 	PROBE_FAILED,
 	PROBE_NONE,
@@ -177,6 +181,8 @@ enum probe {
 struct kroute {
 	enum probe probe;
 	struct droute r;
+	struct in_addr source;
+	bool scoped;
 };
 
 /* An IPv4 address on an interface. */

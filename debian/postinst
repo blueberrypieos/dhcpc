@@ -25,9 +25,9 @@ if [ -n "${2:-}" ] && [ -z "$r" ]; then
 			fi
 		done
 		[ -z "$alive" ] && break
-		if [ "$tries" -ge 5 ]; then
-			printf 'dhcpc: process %s did not stop; clients were not restarted\n' "$pid" >&2
-			exit 1
+		if [ "$tries" -ge 30 ]; then
+			printf 'dhcpc: process %s has not stopped yet\n' "$pid" >&2
+			break
 		fi
 		sleep 1
 		tries=$((tries + 1))
@@ -48,6 +48,12 @@ fi
 if [ -n "$running" ] && [ -x /sbin/ip6config ]; then
 	/sbin/ip6config start-v6 lo0 || true
 fi
-echo "$running" | awk 'NF { $1 = ""; $2 = ""; print }' | while read -r args; do
-	/sbin/dhcpc $args > /dev/null 2>&1 &
+echo "$running" | awk 'NF { $2 = $1; $1 = ""; print }' | while read -r pid args; do
+	(
+		trap '' HUP
+		while kill -0 "$pid" 2>/dev/null; do
+			sleep 1
+		done
+		exec /sbin/dhcpc $args
+	) > /dev/null 2>&1 &
 done
